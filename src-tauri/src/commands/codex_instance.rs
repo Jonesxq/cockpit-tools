@@ -581,6 +581,20 @@ mod tests {
     }
 
     #[test]
+    fn macos_ghostty_launch_plan_uses_ghostty_applescript() {
+        let plan = build_macos_codex_terminal_launch_plan("codex --version", "Ghostty")
+            .expect("Ghostty should have a macOS launch plan");
+
+        assert_eq!(plan.program, "osascript");
+        assert_eq!(plan.terminal_name, "Ghostty");
+        assert_eq!(plan.args.len(), 2);
+        assert_eq!(plan.args[0], "-e");
+        assert!(plan.args[1].contains("tell application \"Ghostty\""));
+        assert!(plan.args[1].contains("new surface configuration"));
+        assert!(plan.args[1].contains("set command of cfg to \"codex --version\""));
+    }
+
+    #[test]
     fn launch_command_preview_does_not_require_an_initialized_profile() {
         let context = CodexLaunchContext {
             user_data_dir: "/path/that/does/not/exist/codex-home".to_string(),
@@ -940,6 +954,7 @@ fn build_macos_codex_terminal_launch_plan(
 ) -> Result<CodexTerminalLaunchPlan, String> {
     let normalized = terminal.trim();
     let is_iterm = normalized.to_ascii_lowercase().contains("iterm");
+    let is_ghostty = normalized.eq_ignore_ascii_case("Ghostty");
     let is_terminal_app =
         normalized.is_empty() || normalized == "system" || normalized == "Terminal";
     let (terminal_name, script) = if is_iterm {
@@ -966,6 +981,19 @@ fn build_macos_codex_terminal_launch_plan(
                 escape_applescript(command)
             ),
         )
+    } else if is_ghostty {
+        (
+            "Ghostty",
+            format!(
+                "tell application \"Ghostty\"
+                    activate
+                    set cfg to new surface configuration
+                    set command of cfg to \"{}\"
+                    new window with configuration cfg
+                end tell",
+                escape_applescript(command)
+            ),
+        )
     } else if is_terminal_app {
         (
             "Terminal.app",
@@ -979,7 +1007,7 @@ fn build_macos_codex_terminal_launch_plan(
         )
     } else {
         return Err(format!(
-            "当前终端暂不支持直接执行：{}。请改用 Terminal 或 iTerm2。",
+            "当前终端暂不支持直接执行：{}。请改用 Terminal、iTerm2 或 Ghostty。",
             normalized
         ));
     };
@@ -1079,7 +1107,11 @@ pub async fn codex_get_instance_quick_config(
     instance_id: String,
 ) -> Result<crate::models::codex::CodexQuickConfig, String> {
     let base_dir = resolve_instance_base_dir(instance_id.as_str())?;
-    modules::codex_account::read_quick_config_from_config_toml(&base_dir)
+    tauri::async_runtime::spawn_blocking(move || {
+        modules::codex_account::read_quick_config_from_config_toml(&base_dir)
+    })
+    .await
+    .map_err(|error| format!("读取 Codex 实例快捷配置后台任务失败: {}", error))?
 }
 
 #[tauri::command]
@@ -1087,13 +1119,27 @@ pub async fn codex_save_instance_quick_config(
     instance_id: String,
     model_context_window: Option<i64>,
     auto_compact_token_limit: Option<i64>,
+    experimental_model_catalog_enabled: Option<bool>,
+    experimental_model_catalog_models: Option<
+        Vec<crate::models::codex::CodexExperimentalModelDefinition>,
+    >,
 ) -> Result<crate::models::codex::CodexQuickConfig, String> {
     let base_dir = resolve_instance_base_dir(instance_id.as_str())?;
-    modules::codex_account::save_quick_config_for_base_dir(
-        &base_dir,
-        model_context_window,
-        auto_compact_token_limit,
-    )
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let saved = modules::codex_account::save_quick_config_for_base_dir(
+            &base_dir,
+            model_context_window,
+            auto_compact_token_limit,
+            experimental_model_catalog_enabled,
+            experimental_model_catalog_models,
+        )?;
+        modules::codex_local_access::refresh_api_service_experimental_model_ids();
+        Ok::<crate::models::codex::CodexQuickConfig, String>(saved)
+    })
+    .await
+    .map_err(|error| format!("保存 Codex 实例快捷配置后台任务失败: {}", error))??;
+    modules::codex_local_access::trigger_gateway_reload_in_background("实验模型目录已更新");
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -1206,6 +1252,31 @@ pub async fn codex_get_session_token_stats_across_instances(
     session_ids: Vec<String>,
 ) -> Result<Vec<modules::codex_session_manager::CodexSessionTokenStats>, String> {
     modules::codex_session_manager::get_session_token_stats_across_instances(session_ids)
+}
+
+#[tauri::command]
+pub async fn codex_query_session_usage(
+    query: modules::codex_session_usage::CodexSessionUsageQuery,
+) -> Result<modules::codex_session_usage::CodexSessionUsageReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        modules::codex_session_usage::query_session_usage(query)
+    })
+    .await
+    .map_err(|error| format!("读取 Codex 会话用量失败: {error}"))?
+}
+
+#[tauri::command]
+pub async fn codex_sync_session_usage(
+    rebuild: Option<bool>,
+    query: Option<modules::codex_session_usage::CodexSessionUsageQuery>,
+) -> Result<modules::codex_session_usage::CodexSessionUsageSyncResult, String> {
+    let rebuild = rebuild.unwrap_or(false);
+    let query = query.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        modules::codex_session_usage::sync_session_usage(rebuild, query)
+    })
+    .await
+    .map_err(|error| format!("扫描 Codex 会话用量失败: {error}"))?
 }
 
 #[tauri::command]
@@ -1651,10 +1722,9 @@ async fn codex_start_instance_internal(
         }
 
         let extra_args = modules::process::parse_extra_args(&default_settings.extra_args);
-        let injection_enabled = modules::codex_app_injection::enabled_for_app()
-            && modules::codex_app_injection::supports_bind_account(
-                default_bind_account_id.as_deref(),
-            );
+        let injection_enabled = modules::codex_app_injection::should_enable_injection(
+            default_bind_account_id.as_deref(),
+        );
         let injection_plan =
             modules::codex_app_injection::build_launch_args(&extra_args, injection_enabled)?;
         let launch_started = Instant::now();
@@ -1816,8 +1886,8 @@ async fn codex_start_instance_internal(
 
     modules::process::ensure_codex_launch_path_configured()?;
     let extra_args = modules::process::parse_extra_args(&instance.extra_args);
-    let injection_enabled = modules::codex_app_injection::enabled_for_app()
-        && modules::codex_app_injection::supports_bind_account(instance.bind_account_id.as_deref());
+    let injection_enabled =
+        modules::codex_app_injection::should_enable_injection(instance.bind_account_id.as_deref());
     let injection_plan =
         modules::codex_app_injection::build_launch_args(&extra_args, injection_enabled)?;
     let launch_started = Instant::now();
